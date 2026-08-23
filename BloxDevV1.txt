@@ -1,0 +1,1881 @@
+--========================================================
+-- AIM CONTROL & ESP (Tracers & Advanced Color Pickers)
+-- Run via Roblox Studio Command Bar / Loadstring
+--========================================================
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Lighting = game:GetService("Lighting")
+local HttpService = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+local ContextActionService = game:GetService("ContextActionService")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = workspace.CurrentCamera
+
+local FlyEnabled = false
+local isFlyingUp = false
+local floatPower = 20
+local flyJumpConnection = nil
+
+
+local FileName = "AimControl_Settings.json"
+local MemoryKey = "AimControl_SavedSettings_v2"
+
+-- getgenv survives when this script is re-executed in the same game session.
+-- The JSON file remains the long-term save for environments that support it.
+local SharedEnvironment = _G
+pcall(function()
+    if type(getgenv) == "function" then
+        SharedEnvironment = getgenv()
+    end
+end)
+
+local DefaultSettings = {
+    Aimbot = false,
+    TargetLock = false,
+    TeamCheck = false,
+    FOV = 150,
+    ShowFOV = false,
+    Smoothness = 0.35,
+    Strength = 1,
+    TargetPart = "Head",
+    MasterESP = false,
+    PlayerESP = false,
+    NameTags = false,
+    HealthTags = false,
+    DistanceTags = false,
+    ItemTags = false,
+    ItemDropESP = false,
+    SkeletonESP = false,
+    SkeletonColor = Color3.fromRGB(255, 255, 255),
+    FullBrightness = false,
+    SelectedPlayerName = "",
+    SpectateEnabled = false,
+    LockKey = "F",
+    Prediction = true,          
+    PredictionStrength = 0.12,  
+    VehicleSpeed = false,
+    VehicleSpeedMultiplier = 2.5,
+    ESPRenderDistance = 3000,
+    JumpPower = false,
+}
+
+local Settings = {}
+
+-- Use a small world-space lift plus a fixed screen-space lift. The screen
+-- offset does not shrink at long range, so the stack stays above the head.
+local PLAYER_TAG_HEIGHT = 3.5
+local PLAYER_TAG_SCREEN_OFFSET = 0.75
+
+-- Convert Roblox-only values into plain JSON data before saving. JSONEncode
+-- cannot save Color3 values directly, which previously caused the entire
+-- settings save to fail silently.
+local function SerializeSettings()
+    local saved = {}
+
+    for key, value in pairs(Settings) do
+        if typeof(value) == "Color3" then
+            saved[key] = {
+                __type = "Color3",
+                R = value.R,
+                G = value.G,
+                B = value.B,
+            }
+        else
+            saved[key] = value
+        end
+    end
+
+    return saved
+end
+
+local function DeserializeSetting(key, value)
+    if key == "SkeletonColor" and type(value) == "table" then
+        local r = tonumber(value.R or value.r)
+        local g = tonumber(value.G or value.g)
+        local b = tonumber(value.B or value.b)
+
+        if r and g and b then
+            return Color3.new(
+                math.clamp(r, 0, 1),
+                math.clamp(g, 0, 1),
+                math.clamp(b, 0, 1)
+            )
+        end
+    end
+
+    return value
+end
+
+local function LoadSettings()
+    -- Prefer the latest in-memory copy when re-executing. If this is a new
+    -- session, fall back to the JSON file.
+    local result = SharedEnvironment[MemoryKey]
+    local success = type(result) == "table"
+
+    if not success then
+        success, result = pcall(function()
+            if type(readfile) ~= "function" then
+                return nil
+            end
+
+            if type(isfile) == "function" and not isfile(FileName) then
+                return nil
+            end
+
+            local raw = readfile(FileName)
+            if type(raw) ~= "string" or raw == "" then
+                return nil
+            end
+
+            return HttpService:JSONDecode(raw)
+        end)
+    end
+
+    if success and type(result) == "table" then
+        for key, value in pairs(DefaultSettings) do
+            if result[key] ~= nil then
+                Settings[key] = DeserializeSetting(key, result[key])
+            else
+                Settings[key] = value
+            end
+        end
+    else
+        for key, value in pairs(DefaultSettings) do
+            Settings[key] = value
+        end
+    end
+
+    -- Keep a clean serialized copy ready for the next execution.
+    SharedEnvironment[MemoryKey] = SerializeSettings()
+end
+
+local function SaveSettings()
+    local serialized = SerializeSettings()
+    SharedEnvironment[MemoryKey] = serialized
+
+    pcall(function()
+        if type(writefile) == "function" then
+            local encoded = HttpService:JSONEncode(serialized)
+            writefile(FileName, encoded)
+        end
+    end)
+end
+
+LoadSettings()
+FlyEnabled = Settings.JumpPower
+
+local ScriptActive = true
+local CurrentTarget = nil
+local IsLockedOn = false
+local TargetLockToggleBtn = nil 
+local SpectateToggleState = Settings.SpectateEnabled
+
+local OriginalLighting = {
+    Brightness = Lighting.Brightness,
+    ClockTime = Lighting.ClockTime,
+    GlobalShadows = Lighting.GlobalShadows,
+    OutdoorAmbient = Lighting.OutdoorAmbient,
+    Ambient = Lighting.Ambient,
+    ColorShift_Top = Lighting.ColorShift_Top,
+}
+
+-- Apply saved features whose effects are not driven directly by the render
+-- loop. Most ESP/aim settings read Settings continuously and need no setup.
+if Settings.FullBrightness then
+    Lighting.Brightness = 3
+    Lighting.ClockTime = 14
+    Lighting.GlobalShadows = false
+    Lighting.OutdoorAmbient = Color3.fromRGB(255, 255, 255)
+    Lighting.Ambient = Color3.fromRGB(255, 255, 255)
+    Lighting.ColorShift_Top = Color3.fromRGB(255, 255, 255)
+end
+
+-- ================================================================
+-- BEST SCRIPT CORE SUPPORT (UI-SAFE)
+-- Definitions only here so scrip 22's UI can reference them.
+-- Nothing below starts input/render loops before the UI loads.
+-- ================================================================
+local DrawingStorage = {}
+local ItemDrawings = {}
+
+local function CreateDrawing(Type, Properties)
+    local Success, DrawingObj = pcall(function()
+        if not Drawing or not Drawing.new then return nil end
+        return Drawing.new(Type)
+    end)
+    if Success and DrawingObj then
+        for Property, Value in pairs(Properties) do
+            pcall(function() DrawingObj[Property] = Value end)
+        end
+        return DrawingObj
+    end
+    return nil
+end
+
+local function InitDrawingESP(Player)
+    if not Player or Player == LocalPlayer or DrawingStorage[Player] then return end
+    local SkeletonLines = {}
+    for i = 1, 14 do
+        local line = CreateDrawing("Line", {
+            Thickness = 1,
+            Color = Settings.SkeletonColor,
+            ZIndex = 2,
+            Visible = false
+        })
+        if line then table.insert(SkeletonLines, line) end
+    end
+    DrawingStorage[Player] = {SkeletonLines = SkeletonLines}
+end
+
+local function RemoveDrawingESP(Player)
+    local storage = DrawingStorage[Player]
+    if not storage then return end
+    if storage.SkeletonLines then
+        for _, line in ipairs(storage.SkeletonLines) do
+            pcall(function() line:Remove() end)
+        end
+    end
+    DrawingStorage[Player] = nil
+end
+
+local function RemoveItemDrawing(item)
+    local d = ItemDrawings[item]
+    if not d then return end
+    for _, key in ipairs({"nameShadow","amountShadow","distanceShadow","name","amount","distance","circle","dot"}) do
+        if d[key] then pcall(function() d[key]:Remove() end) end
+    end
+    if d.highlight then pcall(function() d.highlight:Destroy() end) end
+    ItemDrawings[item] = nil
+end
+
+local function CleanupWorldVisuals()
+    for _, Player in ipairs(Players:GetPlayers()) do
+        if Player.Character then
+            for _, Item in ipairs(Player.Character:GetChildren()) do
+                if Item.Name == "StudioPlayerESP"
+                    or Item.Name == "StudioPlayerItemESP"
+                    or Item.Name == "StudioChamsHighlight"
+                    or Item.Name == "StudioHealthBarESP" then
+                    pcall(function() Item:Destroy() end)
+                end
+            end
+            for _, Item in ipairs(Player.Character:GetDescendants()) do
+                if Item.Name == "StudioNameTag" or Item.Name == "StudioHealthBar" then
+                    pcall(function() Item:Destroy() end)
+                end
+            end
+        end
+        RemoveDrawingESP(Player)
+    end
+    local pending = {}
+    for item in pairs(ItemDrawings) do table.insert(pending, item) end
+    for _, item in ipairs(pending) do RemoveItemDrawing(item) end
+end
+
+-- ================================================================
+-- WINDUI INTERFACE
+-- UI KEPT FROM SCRIP 22; Best script is used only for behavior/fixes.
+-- UI adapted from Script 1; Aimbot / Visuals / Player callbacks
+-- remain wired to the original Best script settings and logic.
+-- ================================================================
+
+local WindUI = nil
+pcall(function()
+    WindUI = loadstring(game:HttpGet(
+        "https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"
+    ))()
+end)
+
+if not WindUI then
+    warn("[Best Script] WindUI failed to load.")
+    return
+end
+
+local Window = WindUI:CreateWindow({
+    Title = "AIM CONTROL",
+    Icon = "crosshair",
+    Author = "Best Script",
+    Folder = "AimControl_Settings",
+    Size = UDim2.fromOffset(650, 400),
+    Theme = "Dark",
+    Transparent = false,
+    Resizable = true,
+    ToggleKey = Enum.KeyCode.M,
+    Radius = 5,
+    ElementsRadius = 4
+})
+
+Window:Tag({
+    Title = "v1",
+    Color = Color3.fromHex("#30ff6a"),
+    Radius = 4
+})
+
+local ConfigManager = Window.ConfigManager
+local myConfig = ConfigManager:CreateConfig("AimControlConfig")
+
+-- Small compatibility ScreenGui used only for the existing FOV visual.
+-- The actual menu is the WindUI window above.
+local Gui = Instance.new("ScreenGui")
+Gui.Name = "AimControlVisuals"
+Gui.ResetOnSpawn = false
+Gui.IgnoreGuiInset = true
+Gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+Gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+local FOVCircle = Instance.new("Frame")
+FOVCircle.Name = "FOVCircle"
+FOVCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+FOVCircle.BackgroundTransparency = 1
+FOVCircle.BorderSizePixel = 0
+FOVCircle.Parent = Gui
+
+local FOVCorner = Instance.new("UICorner")
+FOVCorner.CornerRadius = UDim.new(1, 0)
+FOVCorner.Parent = FOVCircle
+
+local FOVStroke = Instance.new("UIStroke")
+FOVStroke.Thickness = 2
+FOVStroke.Color = Color3.fromRGB(100, 190, 255)
+FOVStroke.Transparency = 0.2
+FOVStroke.Parent = FOVCircle
+
+local function notify(title, content)
+    pcall(function()
+        WindUI:Notify({
+            Title = title,
+            Content = content or "",
+            Duration = 2
+        })
+    end)
+end
+
+-- ================================================================
+-- AIMBOT
+-- ================================================================
+
+local Tab_Aimbot = Window:Tab({Title = "AIMBOT:", Icon = "crosshair"})
+Tab_Aimbot:Section({Title = "AIM CONTROL:"})
+
+local TargetLockToggleBtn = {
+    Button = Instance.new("Frame"),
+    StatusLabel = Instance.new("TextLabel")
+}
+TargetLockToggleBtn.Button.BackgroundColor3 = Color3.fromRGB(30, 31, 39)
+TargetLockToggleBtn.StatusLabel.Text = "OFF"
+TargetLockToggleBtn.StatusLabel.TextColor3 = Color3.fromRGB(130, 135, 145)
+
+local AimbotToggle = Tab_Aimbot:Toggle({
+    Title = "Aimbot Toggle",
+    Value = Settings.Aimbot,
+    Callback = function(v)
+        Settings.Aimbot = v
+        SaveSettings()
+        if not v then
+            CurrentTarget = nil
+            IsLockedOn = false
+        end
+    end
+})
+myConfig:Register("Aimbot", AimbotToggle)
+
+local TargetLockToggle = Tab_Aimbot:Toggle({
+    Title = "Target Lock Toggle",
+    Value = Settings.TargetLock,
+    Callback = function(v)
+        Settings.TargetLock = v
+        SaveSettings()
+        if not v then
+            CurrentTarget = nil
+            IsLockedOn = false
+        end
+    end
+})
+myConfig:Register("TargetLock", TargetLockToggle)
+
+Tab_Aimbot:Input({
+    Title = "Target Lock Key",
+    Desc = "Type a key name, e.g. F",
+    Value = Settings.LockKey or "F",
+    Placeholder = "F",
+    Callback = function(value)
+        local key = tostring(value or ""):upper()
+        if key ~= "" then
+            Settings.LockKey = key
+            SaveSettings()
+        end
+    end
+})
+
+local TeamCheckToggle = Tab_Aimbot:Toggle({
+    Title = "Team Check",
+    Value = Settings.TeamCheck,
+    Callback = function(v)
+        Settings.TeamCheck = v
+        SaveSettings()
+        CurrentTarget = nil
+        IsLockedOn = false
+    end
+})
+myConfig:Register("TeamCheck", TeamCheckToggle)
+
+local FOVSlider = Tab_Aimbot:Slider({
+    Title = "FOV Radius",
+    Step = 1,
+    Value = {Min = 50, Max = 600, Default = Settings.FOV},
+    Callback = function(v)
+        Settings.FOV = tonumber(v) or 150
+        SaveSettings()
+    end
+})
+myConfig:Register("FOV", FOVSlider)
+
+local SmoothSlider = Tab_Aimbot:Slider({
+    Title = "Aim Smoothness",
+    Step = 0.01,
+    Value = {Min = 0.05, Max = 1, Default = Settings.Smoothness},
+    Callback = function(v)
+        Settings.Smoothness = tonumber(v) or 0.35
+        SaveSettings()
+    end
+})
+myConfig:Register("Smoothness", SmoothSlider)
+
+local StrengthSlider = Tab_Aimbot:Slider({
+    Title = "Aim Strength",
+    Step = 0.01,
+    Value = {Min = 0.1, Max = 1, Default = Settings.Strength},
+    Callback = function(v)
+        Settings.Strength = tonumber(v) or 1
+        SaveSettings()
+    end
+})
+myConfig:Register("Strength", StrengthSlider)
+
+local TargetPartButton
+local function ApplyTargetPart(partName)
+    if partName == "BODY" or partName == "HumanoidRootPart" then
+        Settings.TargetPart = "HumanoidRootPart"
+    else
+        Settings.TargetPart = "Head"
+    end
+
+    SaveSettings()
+    CurrentTarget = nil
+    IsLockedOn = false
+
+    local label = (Settings.TargetPart == "Head") and "HEAD" or "BODY"
+    if TargetPartButton then
+        pcall(function()
+            TargetPartButton:SetTitle("Target Part: " .. label)
+        end)
+    end
+    notify("Target Part", "Now aiming at " .. label)
+end
+
+TargetPartButton = Tab_Aimbot:Button({
+    Title = "Target Part: " .. ((Settings.TargetPart == "Head") and "HEAD" or "BODY"),
+    Callback = function()
+        if Settings.TargetPart == "Head" then
+            ApplyTargetPart("BODY")
+        else
+            ApplyTargetPart("HEAD")
+        end
+    end
+})
+
+local PredictionToggle = Tab_Aimbot:Toggle({
+    Title = "Prediction Toggle",
+    Value = Settings.Prediction,
+    Callback = function(v)
+        Settings.Prediction = v
+        SaveSettings()
+    end
+})
+myConfig:Register("Prediction", PredictionToggle)
+
+local PredictionSlider = Tab_Aimbot:Slider({
+    Title = "Prediction Strength",
+    Step = 0.01,
+    Value = {Min = 0.01, Max = 0.3, Default = Settings.PredictionStrength},
+    Callback = function(v)
+        Settings.PredictionStrength = tonumber(v) or 0.12
+        SaveSettings()
+    end
+})
+myConfig:Register("PredictionStrength", PredictionSlider)
+
+-- ================================================================
+-- VISUALS
+-- ================================================================
+
+local Tab_Visuals = Window:Tab({Title = "VISUALS:", Icon = "eye"})
+Tab_Visuals:Section({Title = "ESP:"})
+
+local MasterToggle = Tab_Visuals:Toggle({
+    Title = "Enable ESP (Master)",
+    Value = Settings.MasterESP,
+    Callback = function(enabled)
+        Settings.MasterESP = enabled
+        SaveSettings()
+        if enabled then
+            for _, p in ipairs(Players:GetPlayers()) do
+                InitDrawingESP(p)
+            end
+        else
+            CleanupWorldVisuals()
+        end
+    end
+})
+myConfig:Register("MasterESP", MasterToggle)
+
+local FOVToggle = Tab_Visuals:Toggle({
+    Title = "FOV Circle",
+    Value = Settings.ShowFOV,
+    Callback = function(enabled)
+        Settings.ShowFOV = enabled
+        SaveSettings()
+        if not enabled then
+            FOVCircle.Visible = false
+        end
+    end
+})
+myConfig:Register("ShowFOV", FOVToggle)
+
+local BrightToggle = Tab_Visuals:Toggle({
+    Title = "Full Brightness",
+    Value = Settings.FullBrightness,
+    Callback = function(Value)
+        Settings.FullBrightness = Value
+        SaveSettings()
+        if Value then
+            Lighting.Brightness = 3
+            Lighting.ClockTime = 14
+            Lighting.GlobalShadows = false
+            Lighting.OutdoorAmbient = Color3.fromRGB(255, 255, 255)
+            Lighting.Ambient = Color3.fromRGB(255, 255, 255)
+            Lighting.ColorShift_Top = Color3.fromRGB(255, 255, 255)
+        else
+            Lighting.Brightness = OriginalLighting.Brightness
+            Lighting.ClockTime = OriginalLighting.ClockTime
+            Lighting.GlobalShadows = OriginalLighting.GlobalShadows
+            Lighting.OutdoorAmbient = OriginalLighting.OutdoorAmbient
+            Lighting.Ambient = OriginalLighting.Ambient
+            Lighting.ColorShift_Top = OriginalLighting.ColorShift_Top
+        end
+    end
+})
+myConfig:Register("FullBrightness", BrightToggle)
+
+local SkeletonToggle = Tab_Visuals:Toggle({
+    Title = "Skeleton ESP",
+    Value = Settings.SkeletonESP,
+    Callback = function(enabled)
+        Settings.SkeletonESP = enabled
+        SaveSettings()
+        if not enabled then
+            for _, p in ipairs(Players:GetPlayers()) do
+                if DrawingStorage[p] and DrawingStorage[p].SkeletonLines then
+                    for _, line in ipairs(DrawingStorage[p].SkeletonLines) do
+                        line.Visible = false
+                    end
+                end
+            end
+        end
+    end
+})
+myConfig:Register("SkeletonESP", SkeletonToggle)
+
+local NameToggle = Tab_Visuals:Toggle({
+    Title = "Name Tags",
+    Value = Settings.NameTags,
+    Callback = function(enabled)
+        Settings.NameTags = enabled
+        SaveSettings()
+        -- Best script behavior: remove the shared player billboard when
+        -- none of the text-based ESP options still need it.
+        if not enabled and not Settings.HealthTags and not Settings.DistanceTags and not Settings.ItemTags then
+            for _, player in ipairs(Players:GetPlayers()) do
+                if player.Character and player.Character:FindFirstChild("Head") then
+                    local bb = player.Character.Head:FindFirstChild("StudioPlayerItemESP")
+                    if bb then pcall(function() bb:Destroy() end) end
+                end
+            end
+        end
+    end
+})
+myConfig:Register("NameTags", NameToggle)
+
+local HealthToggle = Tab_Visuals:Toggle({
+    Title = "Ghost Health Bar",
+    Value = Settings.HealthTags,
+    Callback = function(enabled)
+        Settings.HealthTags = enabled
+        SaveSettings()
+        -- Best script behavior: immediately remove existing health bars
+        -- when this option is switched off.
+        if not enabled then
+            for _, player in ipairs(Players:GetPlayers()) do
+                if player.Character then
+                    local healthBar = player.Character:FindFirstChild("StudioHealthBarESP")
+                    if healthBar then pcall(function() healthBar:Destroy() end) end
+                end
+            end
+        end
+    end
+})
+myConfig:Register("HealthTags", HealthToggle)
+
+local DistanceToggle = Tab_Visuals:Toggle({
+    Title = "Distance Display",
+    Value = Settings.DistanceTags,
+    Callback = function(enabled)
+        Settings.DistanceTags = enabled
+        SaveSettings()
+        -- Best script behavior: clean the shared billboard when nothing
+        -- else still needs it.
+        if not enabled and not Settings.NameTags and not Settings.HealthTags and not Settings.ItemTags then
+            for _, player in ipairs(Players:GetPlayers()) do
+                if player.Character and player.Character:FindFirstChild("Head") then
+                    local bb = player.Character.Head:FindFirstChild("StudioPlayerItemESP")
+                    if bb then pcall(function() bb:Destroy() end) end
+                end
+            end
+        end
+    end
+})
+myConfig:Register("DistanceTags", DistanceToggle)
+
+local ItemToggle = Tab_Visuals:Toggle({
+    Title = "Item Display",
+    Value = Settings.ItemTags,
+    Callback = function(enabled)
+        Settings.ItemTags = enabled
+        SaveSettings()
+        -- Best script behavior: remove the shared item/name/distance
+        -- billboard if the remaining options no longer require it.
+        if not enabled and not Settings.NameTags and not Settings.DistanceTags then
+            for _, player in ipairs(Players:GetPlayers()) do
+                if player.Character and player.Character:FindFirstChild("Head") then
+                    local bb = player.Character.Head:FindFirstChild("StudioPlayerItemESP")
+                    if bb then pcall(function() bb:Destroy() end) end
+                end
+            end
+        end
+    end
+})
+myConfig:Register("ItemTags", ItemToggle)
+
+local DropToggle = Tab_Visuals:Toggle({
+    Title = "Dropped Item ESP",
+    Value = Settings.ItemDropESP,
+    Callback = function(enabled)
+        Settings.ItemDropESP = enabled
+        SaveSettings()
+        if not enabled then
+            local pending = {}
+            for item in pairs(ItemDrawings) do table.insert(pending, item) end
+            for _, item in ipairs(pending) do RemoveItemDrawing(item) end
+        end
+    end
+})
+myConfig:Register("ItemDropESP", DropToggle)
+
+pcall(function()
+    Tab_Visuals:Colorpicker({
+        Title = "Skeleton Color",
+        Default = Settings.SkeletonColor,
+        Callback = function(color)
+            Settings.SkeletonColor = color
+            SaveSettings()
+            for _, storage in pairs(DrawingStorage) do
+                if storage.SkeletonLines then
+                    for _, line in ipairs(storage.SkeletonLines) do
+                        line.Color = color
+                    end
+                end
+            end
+        end
+    })
+end)
+
+local RenderSlider = Tab_Visuals:Slider({
+    Title = "ESP Render Distance",
+    Step = 100,
+    Value = {Min = 1000, Max = 5000, Default = Settings.ESPRenderDistance},
+    Callback = function(v)
+        Settings.ESPRenderDistance = tonumber(v) or 3000
+        SaveSettings()
+    end
+})
+myConfig:Register("ESPRenderDistance", RenderSlider)
+
+-- ================================================================
+-- PLAYER
+-- ================================================================
+
+local Tab_Player = Window:Tab({Title = "PLAYER:", Icon = "user"})
+Tab_Player:Section({Title = "PLAYER CONTROL:"})
+
+local function GetPlayerNames()
+    local names = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        table.insert(names, p.Name)
+    end
+    table.sort(names)
+    return names
+end
+
+local function SetSelectedPlayer(name)
+    if name and name ~= "" then
+        Settings.SelectedPlayerName = name
+        SaveSettings()
+    end
+end
+
+-- Scrollable/searchable player list. WindUI dropdowns automatically scroll
+-- when there are more players than can fit in the menu.
+local function GetSelectablePlayerNames()
+    local names = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then
+            table.insert(names, p.Name)
+        end
+    end
+    table.sort(names, function(a, b)
+        return string.lower(a) < string.lower(b)
+    end)
+    return names
+end
+
+local initialPlayer = nil
+if Settings.SelectedPlayerName ~= "" and Players:FindFirstChild(Settings.SelectedPlayerName) then
+    initialPlayer = Settings.SelectedPlayerName
+end
+
+local PlayerDropdown = Tab_Player:Dropdown({
+    Title = "Target Player",
+    Desc = "Select a player to spectate",
+    Values = GetSelectablePlayerNames(),
+    Value = initialPlayer,
+    AllowNone = true,
+    Multi = false,
+    SearchBarEnabled = true,
+    MenuWidth = 300,
+    Callback = function(value)
+        local name = value
+        if type(value) == "table" then
+            name = value.Title or value.Name
+        end
+        name = tostring(name or "")
+        if name ~= "" and Players:FindFirstChild(name) then
+            SetSelectedPlayer(name)
+
+            -- If spectate is already enabled, switch cameras immediately.
+            if SpectateToggleState then
+                local selected = Players:FindFirstChild(name)
+                local humanoid = selected and selected.Character and selected.Character:FindFirstChildOfClass("Humanoid")
+                if humanoid then
+                    Camera.CameraType = Enum.CameraType.Custom
+                    Camera.CameraSubject = humanoid
+                end
+            end
+        end
+    end
+})
+
+local function RefreshPlayerDropdown()
+    if not PlayerDropdown then return end
+    local values = GetSelectablePlayerNames()
+    pcall(function()
+        PlayerDropdown:Refresh(values)
+    end)
+
+    -- Clear an old selection if that player left.
+    if Settings.SelectedPlayerName ~= "" and not Players:FindFirstChild(Settings.SelectedPlayerName) then
+        Settings.SelectedPlayerName = ""
+        SaveSettings()
+        pcall(function() PlayerDropdown:Select(nil) end)
+    end
+end
+
+Players.PlayerAdded:Connect(function()
+    task.defer(RefreshPlayerDropdown)
+end)
+Players.PlayerRemoving:Connect(function()
+    task.defer(RefreshPlayerDropdown)
+end)
+
+local JumpToggle = Tab_Player:Toggle({
+    Title = "Jump Power",
+    Value = Settings.JumpPower,
+    Callback = function(enabled)
+        Settings.JumpPower = enabled
+        SaveSettings()
+        FlyEnabled = enabled
+        if not FlyEnabled then
+            isFlyingUp = false
+        end
+    end
+})
+myConfig:Register("JumpPower", JumpToggle)
+
+local SpectateToggle = Tab_Player:Toggle({
+    Title = "Spectate Player",
+    Value = Settings.SpectateEnabled,
+    Callback = function(v)
+        Settings.SpectateEnabled = v
+        SpectateToggleState = v
+        SaveSettings()
+        if not v then
+            Camera.CameraType = Enum.CameraType.Custom
+            Camera.CameraSubject = LocalPlayer.Character
+                and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                or nil
+        end
+    end
+})
+myConfig:Register("SpectateEnabled", SpectateToggle)
+
+local VehicleToggle = Tab_Player:Toggle({
+    Title = "Vehicle Speed",
+    Value = Settings.VehicleSpeed,
+    Callback = function(v)
+        Settings.VehicleSpeed = v
+        SaveSettings()
+    end
+})
+myConfig:Register("VehicleSpeed", VehicleToggle)
+
+local VehicleSlider = Tab_Player:Slider({
+    Title = "Speed Multiplier",
+    Step = 0.1,
+    Value = {Min = 1, Max = 10, Default = Settings.VehicleSpeedMultiplier},
+    Callback = function(v)
+        Settings.VehicleSpeedMultiplier = tonumber(v) or 2.5
+        SaveSettings()
+    end
+})
+myConfig:Register("VehicleSpeedMultiplier", VehicleSlider)
+
+Window:Tab({Title = "SETTINGS:", Icon = "settings"}):Section({
+    Title = "CONFIG"
+})
+
+-- Keep the original script's target-lock status compatibility object.
+TargetLockToggleBtn.Button:Destroy()
+TargetLockToggleBtn.StatusLabel:Destroy()
+
+-- M toggles the WindUI window. WindUI itself owns the menu visibility.
+-- ================================================================
+-- END WINDUI INTERFACE
+-- ================================================================
+-- BEST SCRIPT RUNTIME SUPPORT
+-- Starts only after scrip 22's WindUI has successfully been created.
+-- ================================================================
+pcall(function()
+    for _, p in ipairs(Players:GetPlayers()) do InitDrawingESP(p) end
+    Players.PlayerAdded:Connect(InitDrawingESP)
+    Players.PlayerRemoving:Connect(RemoveDrawingESP)
+end)
+
+pcall(function()
+    ContextActionService:UnbindAction("FlyUp")
+    ContextActionService:BindAction("FlyUp", function(actionName, inputState, inputObject)
+        if not FlyEnabled then return Enum.ContextActionResult.Pass end
+        local jumpPressed = false
+        if inputObject.UserInputType == Enum.UserInputType.Keyboard and inputObject.KeyCode == Enum.KeyCode.Space then
+            jumpPressed = true
+        elseif inputObject.UserInputType == Enum.UserInputType.Touch then
+            jumpPressed = true
+        end
+        if jumpPressed then
+            if inputState == Enum.UserInputState.Begin then
+                isFlyingUp = true
+                local character = LocalPlayer.Character
+                local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+                if humanoid then humanoid.Jump = true end
+                return Enum.ContextActionResult.Sink
+            elseif inputState == Enum.UserInputState.End then
+                isFlyingUp = false
+                return Enum.ContextActionResult.Sink
+            end
+        end
+        return Enum.ContextActionResult.Pass
+    end, false, Enum.KeyCode.Space)
+end)
+
+pcall(function()
+    RunService.RenderStepped:Connect(function()
+        if FlyEnabled and isFlyingUp then
+            local character = LocalPlayer.Character
+            local hrp = character and character:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                hrp.Velocity = Vector3.new(hrp.Velocity.X, floatPower, hrp.Velocity.Z)
+            end
+        end
+    end)
+end)
+
+pcall(function()
+    LocalPlayer.CharacterAdded:Connect(function(char)
+        local hum = char:WaitForChild("Humanoid")
+        if flyJumpConnection then pcall(function() flyJumpConnection:Disconnect() end) end
+        flyJumpConnection = hum:GetPropertyChangedSignal("Jumping"):Connect(function()
+            isFlyingUp = FlyEnabled and hum.Jumping or false
+        end)
+    end)
+end)
+
+-- ================================================================
+-- ITEM DATABASE / DROPPED ITEM ESP
+-- ========================================================
+local ItemsFolder = ReplicatedStorage:WaitForChild("Items")
+local DroppedItems = Workspace:WaitForChild("DroppedItems")
+local RARITY_COLORS = {
+    Common = Color3.fromRGB(255, 255, 255),
+    Uncommon = Color3.fromRGB(99, 255, 52),
+    Rare = Color3.fromRGB(51, 170, 255),
+    Epic = Color3.fromRGB(237, 44, 255),
+    Legendary = Color3.fromRGB(255, 225, 50), -- Brighter Gold to override engine tint
+    Omega = Color3.fromRGB(255, 20, 51),
+    Exotic = Color3.fromRGB(255, 50, 50)
+}
+local WeaponDB = {}
+
+-- Script 1-compatible indexes. These keep the full dynamic database while
+-- also allowing reliable lookup when a tool's mesh changes or is missing.
+local WeaponDBByToolName = {}
+local WeaponDBByItemId = {}
+
+local function registerItems(folder)
+    if not folder then return end
+
+    for _, tool in ipairs(folder:GetChildren()) do
+        if tool:IsA("Tool") then
+            local handle = tool:FindFirstChild("Handle")
+            local key
+            local displayName = tool:GetAttribute("DisplayName") or tool.Name
+            local itemId = tool:GetAttribute("ItemId") or tool:GetAttribute("Id") or tool.Name
+            local rarity = tool:GetAttribute("RarityName") or "Common"
+            local imageId = tool:GetAttribute("ImageId") or "rbxassetid://7072725737"
+
+            -- Same priority as Script 1: mesh -> ItemId -> name.
+            if handle then
+                local mesh = handle:FindFirstChildOfClass("SpecialMesh")
+                if mesh and mesh.MeshId ~= "" then
+                    key = mesh.MeshId .. (mesh.TextureId or "") .. "_RARITY_" .. rarity
+                elseif handle:IsA("MeshPart") and handle.MeshId ~= "" then
+                    key = handle.MeshId .. (handle.TextureID or "") .. "_RARITY_" .. rarity
+                end
+            end
+
+            if not key and itemId and itemId ~= "" and itemId ~= tool.Name then
+                key = "ITEMID_" .. tostring(itemId) .. "_RARITY_" .. rarity
+            end
+
+            if not key then
+                key = "NAME_" .. displayName .. "_" .. tool.Name .. "_RARITY_" .. rarity
+            end
+
+            local info = {
+                Name = displayName,
+                Rarity = rarity,
+                ImageId = imageId,
+                ToolName = tool.Name,
+                ItemId = itemId,
+                Category = folder.Name
+            }
+
+            WeaponDB[key] = info
+            WeaponDBByToolName[tostring(tool.Name)] = info
+
+            if itemId and itemId ~= "" then
+                WeaponDBByItemId[tostring(itemId)] = info
+            end
+        end
+    end
+end
+
+local function getItemKey(tool)
+    if not tool or not tool:IsA("Tool") then return nil end
+
+    local handle = tool:FindFirstChild("Handle")
+    local displayName = tool:GetAttribute("DisplayName") or tool.Name
+    local itemId = tool:GetAttribute("ItemId") or tool:GetAttribute("Id") or tool.Name
+    local rarity = tool:GetAttribute("RarityName") or "Common"
+
+    if handle then
+        local mesh = handle:FindFirstChildOfClass("SpecialMesh")
+        if mesh and mesh.MeshId ~= "" then
+            return mesh.MeshId .. (mesh.TextureId or "") .. "_RARITY_" .. rarity
+        end
+        if handle:IsA("MeshPart") and handle.MeshId ~= "" then
+            return handle.MeshId .. (handle.TextureID or "") .. "_RARITY_" .. rarity
+        end
+    end
+
+    if itemId and itemId ~= "" and itemId ~= tool.Name then
+        return "ITEMID_" .. tostring(itemId) .. "_RARITY_" .. rarity
+    end
+
+    return "NAME_" .. displayName .. "_" .. tool.Name .. "_RARITY_" .. rarity
+end
+
+local function getWeaponInfo(tool)
+    if not tool or not tool:IsA("Tool") then return nil end
+
+    -- First use the exact Script 1 key.
+    local info = WeaponDB[getItemKey(tool)]
+    if info then return info end
+
+    -- Then use stable identifiers as fallbacks. This handles tools whose
+    -- runtime Handle/Mesh differs from the definition in ReplicatedStorage.
+    local itemId = tool:GetAttribute("ItemId") or tool:GetAttribute("Id")
+    if itemId then
+        info = WeaponDBByItemId[tostring(itemId)]
+        if info then return info end
+    end
+
+    return WeaponDBByToolName[tostring(tool.Name)]
+end
+
+for _, category in ipairs({"gun", "melee", "throwable", "consumable", "farming", "misc", "rod", "fish"}) do
+    pcall(function()
+        registerItems(ItemsFolder:WaitForChild(category, 5))
+    end)
+end
+
+local function getRarityColor(item)
+    if not item then return Color3.fromRGB(255, 255, 255) end
+    if item.Name == "Money" then return Color3.fromRGB(0, 255, 0) end
+
+    local itemId = item:GetAttribute("ItemId") or item:GetAttribute("Id")
+    local rarity = item:GetAttribute("RarityName")
+    if rarity then return RARITY_COLORS[rarity] or Color3.fromRGB(255,255,255) end
+
+    if itemId then
+        local info = WeaponDBByItemId[tostring(itemId)]
+        if info then return RARITY_COLORS[info.Rarity] or Color3.fromRGB(255,255,255) end
+    end
+
+    local info = WeaponDBByToolName[tostring(item.Name)]
+    if info then return RARITY_COLORS[info.Rarity] or Color3.fromRGB(255,255,255) end
+
+    return Color3.fromRGB(255, 255, 255)
+end
+
+local ITEM_DATABASE = {}
+local ITEM_DATABASE_SEEN = {}
+for _, info in pairs(WeaponDB) do
+    local toolName = tostring(info.ToolName or "")
+    if toolName ~= "" and not ITEM_DATABASE_SEEN[toolName] then
+        ITEM_DATABASE_SEEN[toolName] = true
+        table.insert(ITEM_DATABASE, {
+            meshPattern = string.lower(toolName),
+            displayName = info.Name,
+            rarity = info.Rarity,
+            colorHex = "rgb(255,255,255)",
+            isPrefix = true
+        })
+    end
+end
+
+local function GetTargetPart(Character)
+    if not Character then return nil end
+
+    -- Make HEAD/BODY selection affect the actual part used by the aimbot.
+    if Settings.TargetPart == "HumanoidRootPart" then
+        return Character:FindFirstChild("HumanoidRootPart")
+            or Character:FindFirstChild("UpperTorso")
+            or Character:FindFirstChild("Torso")
+            or Character:FindFirstChild("Head")
+            or Character:FindFirstChildWhichIsA("BasePart")
+    end
+
+    return Character:FindFirstChild("Head")
+        or Character:FindFirstChild("HumanoidRootPart")
+        or Character:FindFirstChildWhichIsA("BasePart")
+end
+
+local function IsFriend(Player)
+    if Player == LocalPlayer then return false end
+    local success, result = pcall(function()
+        return LocalPlayer:IsFriendsWith(Player.UserId)
+    end)
+    return success and result
+end
+
+local function IsValidTarget(Player)
+    if not Player or Player == LocalPlayer then return false end
+    if Settings.TeamCheck and IsFriend(Player) then return false end
+    local Character = Player.Character
+    if not Character then return false end
+    local RootPart = Character:FindFirstChild("HumanoidRootPart") or Character:FindFirstChild("Head") or Character:FindFirstChildWhichIsA("BasePart")
+    if not RootPart then return false end
+    local Humanoid = Character:FindFirstChildOfClass("Humanoid")
+    if Humanoid and Humanoid.Health <= 0 then return false end
+    return true
+end
+
+local function GetClosestTarget()
+    local ScreenCenter = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+    local Closest = nil
+    local ShortestDistance = Settings.FOV
+
+    for _, Player in ipairs(Players:GetPlayers()) do
+        if IsValidTarget(Player) then
+            local Part = GetTargetPart(Player.Character)
+            if Part then
+                local Position, OnScreen = Camera:WorldToViewportPoint(Part.Position)
+                if OnScreen and Position.Z > 0 then
+                    local Distance = (Vector2.new(Position.X, Position.Y) - ScreenCenter).Magnitude
+                    if Distance < ShortestDistance then
+                        ShortestDistance = Distance
+                        Closest = Player
+                    end
+                end
+            end
+        end
+    end
+    return Closest
+end
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if not gameProcessed and input.UserInputType == Enum.UserInputType.Keyboard then
+        local currentEnumKey = Enum.KeyCode[Settings.LockKey] or Enum.KeyCode.F
+        if input.KeyCode == currentEnumKey then
+            if Settings.Aimbot and Settings.TargetLock then
+                if IsLockedOn then
+                    IsLockedOn = false
+                    CurrentTarget = nil
+                else
+                    local Target = GetClosestTarget()
+                    if Target then
+                        CurrentTarget = Target
+                        IsLockedOn = true
+                    end
+                end
+            end
+        end
+    end
+end)
+
+local function UpdateSkeletonLine(Line, PartA, PartB)
+    if not PartA or not PartB then Line.Visible = false return end
+    local PosA, OnA = Camera:WorldToViewportPoint(PartA.Position)
+    local PosB, OnB = Camera:WorldToViewportPoint(PartB.Position)
+    if OnA or OnB then
+        Line.From = Vector2.new(PosA.X, PosA.Y)
+        Line.To = Vector2.new(PosB.X, PosB.Y)
+        Line.Color = Settings.SkeletonColor
+        Line.Visible = true
+    else
+        Line.Visible = false
+    end
+end
+
+-- ========================================================
+-- DROPPED ITEM ESP (optimized for large drop piles)
+-- ========================================================
+local ITEM_ESP_MAX = 50
+local ITEM_ESP_TEXT_SIZE = 18
+local ITEM_ESP_SCAN_INTERVAL = 0.25
+local NextItemESPScan = 0
+local ActiveDroppedItems = {}
+local TrackedDroppedItems = {}
+local ItemZoneCache = setmetatable({}, {__mode = "k"})
+
+local function HideItemDrawing(d)
+    if not d then return end
+    for _, key in ipairs({"name", "amount", "distance"}) do
+        if d[key] then d[key].Visible = false end
+    end
+    if d.highlight then d.highlight.Enabled = false end
+end
+
+local function CleanupItemDrawings(keep)
+    local pending = {}
+    for item in pairs(ItemDrawings) do
+        if not item or not item.Parent or (keep and not keep[item]) then
+            table.insert(pending, item)
+        end
+    end
+    for _, item in ipairs(pending) do
+        RemoveItemDrawing(item)
+    end
+end
+
+local function GetDroppedItemDisplayName(item)
+    local displayName = item:GetAttribute("DisplayName")
+    if displayName and displayName ~= "" then return tostring(displayName) end
+
+    local itemId = item:GetAttribute("ItemId") or item:GetAttribute("Id")
+    if itemId then
+        local info = WeaponDBByItemId[tostring(itemId)]
+        if info then return info.Name end
+    end
+
+    local info = WeaponDBByToolName[tostring(item.Name)]
+    if info then return info.Name end
+
+    return item.Name
+end
+
+local function GetDropZone(item)
+    local cached = ItemZoneCache[item]
+    if cached and cached.Parent and cached:IsA("BasePart") then
+        return cached
+    end
+
+    local zone = item:FindFirstChild("PickUpZone")
+    if not zone or not zone:IsA("BasePart") then
+        zone = item.PrimaryPart
+    end
+    if not zone or not zone:IsA("BasePart") then
+        zone = item:FindFirstChildWhichIsA("BasePart", true)
+    end
+
+    if zone then ItemZoneCache[item] = zone end
+    return zone
+end
+
+local function GetItemLabelOffset(item, zone)
+    local ok, boxCFrame, boxSize = pcall(function()
+        return item:GetBoundingBox()
+    end)
+    if not ok or not boxCFrame or not boxSize then
+        return Vector3.new(0, -1.5, 0)
+    end
+
+    return (boxCFrame.Position - zone.Position) - Vector3.new(0, (boxSize.Y * 0.5) + 0.65, 0)
+end
+
+local function CreateItemText(size)
+    return CreateDrawing("Text", {
+        Outline = true,
+        OutlineColor = Color3.fromRGB(0, 0, 0),
+        Center = true,
+        Font = 2,
+        Transparency = 1,
+        ZIndex = 7,
+        Size = size,
+        Visible = false
+    })
+end
+
+local function EnsureItemDrawing(item, zone)
+    local d = ItemDrawings[item]
+    if d then
+        if d.zone ~= zone then
+            d.zone = zone
+            d.labelOffset = GetItemLabelOffset(item, zone)
+        end
+        return d
+    end
+
+    d = {
+        name = CreateItemText(ITEM_ESP_TEXT_SIZE),
+        amount = CreateItemText(15),
+        distance = CreateItemText(14),
+        zone = zone,
+        displayName = GetDroppedItemDisplayName(item),
+        color = getRarityColor(item),
+        labelOffset = GetItemLabelOffset(item, zone)
+    }
+
+    if not d.name or not d.amount or not d.distance then
+        for _, key in ipairs({"name", "amount", "distance"}) do
+            if d[key] then pcall(function() d[key]:Remove() end) end
+        end
+        return nil
+    end
+
+    d.readableColor = d.color:Lerp(Color3.fromRGB(255, 255, 255), 0.12)
+    d.name.Text = d.displayName
+    d.name.Color = d.readableColor
+    d.amount.Color = Color3.fromRGB(245, 245, 245)
+    d.distance.Color = d.readableColor
+
+    local ok, highlight = pcall(function()
+        local h = Instance.new("Highlight")
+        h.Name = "StudioDroppedItemHighlight"
+        h.FillTransparency = 0.4
+        h.OutlineTransparency = 0.1
+        h.FillColor = d.color
+        h.OutlineColor = d.color
+        h.Adornee = item
+        h.Enabled = false
+        h.Parent = item
+        return h
+    end)
+    if ok then d.highlight = highlight end
+
+    ItemDrawings[item] = d
+    return d
+end
+
+local function TrackDroppedItem(item)
+    if item and item:IsA("Model") then
+        TrackedDroppedItems[item] = true
+    end
+end
+
+for _, item in ipairs(DroppedItems:GetChildren()) do
+    TrackDroppedItem(item)
+end
+
+DroppedItems.ChildAdded:Connect(TrackDroppedItem)
+DroppedItems.ChildRemoved:Connect(function(item)
+    TrackedDroppedItems[item] = nil
+    ItemZoneCache[item] = nil
+    RemoveItemDrawing(item)
+end)
+
+local function RefreshDroppedItemSelection(hrp)
+    local nearby = {}
+    local maxDistance = Settings.ESPRenderDistance or 3000
+    local maxDistanceSquared = maxDistance * maxDistance
+
+    for item in pairs(TrackedDroppedItems) do
+        if item.Parent == DroppedItems and not item:GetAttribute("Locked") then
+            local zone = GetDropZone(item)
+            if zone then
+                local delta = zone.Position - hrp.Position
+                local distanceSquared = delta:Dot(delta)
+                if distanceSquared <= maxDistanceSquared then
+                    table.insert(nearby, {
+                        item = item,
+                        zone = zone,
+                        distanceSquared = distanceSquared
+                    })
+                end
+            end
+        elseif not item.Parent then
+            TrackedDroppedItems[item] = nil
+            ItemZoneCache[item] = nil
+        end
+    end
+
+    table.sort(nearby, function(a, b)
+        return a.distanceSquared < b.distanceSquared
+    end)
+
+    local nextActive = {}
+    local keep = {}
+    for i = 1, math.min(ITEM_ESP_MAX, #nearby) do
+        local entry = nearby[i]
+        local d = EnsureItemDrawing(entry.item, entry.zone)
+        if d then
+            entry.drawing = d
+            table.insert(nextActive, entry)
+            keep[entry.item] = true
+        end
+    end
+
+    CleanupItemDrawings(keep)
+    ActiveDroppedItems = nextActive
+end
+
+local function UpdateDroppedItemESP()
+    if not ScriptActive or not Settings.MasterESP or not Settings.ItemDropESP then
+        if #ActiveDroppedItems > 0 then
+            CleanupItemDrawings({})
+            ActiveDroppedItems = {}
+        end
+        return
+    end
+
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp or not DroppedItems then return end
+
+    local now = os.clock()
+    if now >= NextItemESPScan then
+        NextItemESPScan = now + ITEM_ESP_SCAN_INTERVAL
+        RefreshDroppedItemSelection(hrp)
+    end
+
+    for _, entry in ipairs(ActiveDroppedItems) do
+        local item, zone, d = entry.item, entry.zone, entry.drawing
+        if item.Parent and zone.Parent and ItemDrawings[item] == d then
+            HideItemDrawing(d)
+            local screen, onScreen = Camera:WorldToViewportPoint(zone.Position)
+            if onScreen and screen.Z > 0 then
+                if d.highlight then
+                    d.highlight.Enabled = true
+                end
+
+                local labelPoint = zone.Position + d.labelOffset
+                local labelScreen = Camera:WorldToViewportPoint(labelPoint)
+                local labelY = labelScreen.Z > 0 and labelScreen.Y or (screen.Y + 32)
+
+                -- Display Name
+                d.name.Position = Vector2.new(screen.X, labelY)
+
+                -- Quantity (e.g. 20x)
+                local amount = tonumber(item:GetAttribute("Amount")) or tonumber(item:GetAttribute("Count")) or 1
+                d.amount.Position = Vector2.new(screen.X, labelY + 21)
+                if d.lastAmount ~= amount then
+                    d.lastAmount = amount
+                    d.amount.Text = amount > 1 and (tostring(amount) .. "x") or ""
+                end
+
+                -- Distance
+                local dist = (zone.Position - hrp.Position).Magnitude
+                local roundedDistance = math.floor(dist + 0.5)
+                local distanceY = labelY + ((amount > 1) and 39 or 21)
+                d.distance.Position = Vector2.new(screen.X, distanceY)
+                if d.lastDistance ~= roundedDistance then
+                    d.lastDistance = roundedDistance
+                    d.distance.Text = string.format("[%d studs]", roundedDistance)
+                end
+
+                d.name.Visible = true
+                d.amount.Visible = amount > 1
+                d.distance.Visible = true
+            end
+        end
+    end
+end
+
+RunService.RenderStepped:Connect(function()
+    if not ScriptActive then return end
+    UpdateDroppedItemESP()
+
+    local Character = LocalPlayer.Character
+    if Character then
+        if Settings.VehicleSpeed then
+            local humanoid = Character:FindFirstChildOfClass("Humanoid")
+            if humanoid and humanoid.SeatPart then
+                local seat = humanoid.SeatPart
+                if seat:IsA("VehicleSeat") then
+                    seat.MaxSpeed = 100 * Settings.VehicleSpeedMultiplier
+                    seat.Torque = 5000 * Settings.VehicleSpeedMultiplier
+                    
+                    local vehicleModel = seat.Parent
+                    if vehicleModel and vehicleModel:IsA("Model") then
+                        local primaryPart = vehicleModel.PrimaryPart or vehicleModel:FindFirstChild("HumanoidRootPart") or vehicleModel:FindFirstChildWhichIsA("BasePart")
+                        if primaryPart and seat.Throttle ~= 0 then
+                            primaryPart.AssemblyLinearVelocity = primaryPart.AssemblyLinearVelocity + (primaryPart.CFrame.LookVector * (seat.Throttle * Settings.VehicleSpeedMultiplier * 3))
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if SpectateToggleState and Settings.SelectedPlayerName ~= "" then
+        local targetPlayer = Players:FindFirstChild(Settings.SelectedPlayerName)
+        if targetPlayer and targetPlayer.Character then
+            local targetHumanoid = targetPlayer.Character:FindFirstChildOfClass("Humanoid")
+            if targetHumanoid then
+                Camera.CameraType = Enum.CameraType.Custom
+                Camera.CameraSubject = targetHumanoid
+            end
+        end
+    else
+        if Camera.CameraSubject ~= (Character and Character:FindFirstChildOfClass("Humanoid")) and not SpectateToggleState then
+            if Character and Character:FindFirstChildOfClass("Humanoid") then
+                Camera.CameraType = Enum.CameraType.Custom
+                Camera.CameraSubject = Character:FindFirstChildOfClass("Humanoid")
+            end
+        end
+    end
+
+    FOVCircle.Visible = Settings.MasterESP and Settings.ShowFOV
+    FOVCircle.Position = UDim2.fromOffset(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+    FOVCircle.Size = UDim2.fromOffset(Settings.FOV * 2, Settings.FOV * 2)
+
+    if TargetLockToggleBtn then
+        if IsLockedOn then
+            TargetLockToggleBtn.Button.BackgroundColor3 = Color3.fromRGB(36, 54, 46)
+            TargetLockToggleBtn.StatusLabel.Text = "LOCKED"
+            TargetLockToggleBtn.StatusLabel.TextColor3 = Color3.fromRGB(90, 220, 150)
+        else
+            if Settings.TargetLock then
+                TargetLockToggleBtn.Button.BackgroundColor3 = Color3.fromRGB(54, 46, 36)
+                TargetLockToggleBtn.StatusLabel.Text = "READY"
+                TargetLockToggleBtn.StatusLabel.TextColor3 = Color3.fromRGB(255, 180, 50)
+            end
+        end
+    end
+
+    if not Settings.Aimbot then
+        CurrentTarget = nil
+        IsLockedOn = false
+    else
+        if Settings.TargetLock then
+            if IsLockedOn and not IsValidTarget(CurrentTarget) then
+                CurrentTarget = nil
+                IsLockedOn = false
+            end
+        else
+            CurrentTarget = GetClosestTarget()
+        end
+
+        if CurrentTarget and CurrentTarget.Character then
+            local TargetPart = GetTargetPart(CurrentTarget.Character)
+            if TargetPart then
+                local CamCFrame = Camera.CFrame
+                local TargetPos = TargetPart.Position
+                
+                if Settings.Prediction then
+                    local RootPart = CurrentTarget.Character:FindFirstChild("HumanoidRootPart")
+                    if RootPart then
+                        TargetPos = TargetPos + (RootPart.AssemblyLinearVelocity * Settings.PredictionStrength)
+                    end
+                end
+
+                local DesiredCFrame = CFrame.lookAt(CamCFrame.Position, TargetPos)
+                local Alpha = math.clamp(Settings.Smoothness * Settings.Strength, 0.05, 1)
+                Camera.CFrame = CamCFrame:Lerp(DesiredCFrame, Alpha)
+            end
+        end
+    end
+
+    local myRoot = Character and Character:FindFirstChild("HumanoidRootPart")
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and player.Character then
+            local char = player.Character
+            local rootPart = char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Head")
+            local humanoid = char:FindFirstChildOfClass("Humanoid")
+            local head = char:FindFirstChild("Head")
+            local isAlive = not humanoid or humanoid.Health > 0
+            local isFriend = IsFriend(player)
+
+            local withinDistance = true
+            if myRoot and rootPart then
+                local distanceVal = (myRoot.Position - rootPart.Position).Magnitude
+                if distanceVal > Settings.ESPRenderDistance then
+                    withinDistance = false
+                end
+            end
+
+            local storage = DrawingStorage[player]
+            if not storage and Settings.MasterESP then
+                InitDrawingESP(player)
+                storage = DrawingStorage[player]
+            end
+
+            if storage and Settings.MasterESP and isAlive and withinDistance then
+                if Settings.SkeletonESP and humanoid then
+                    local s = storage.SkeletonLines
+                    local r15 = humanoid.RigType == Enum.HumanoidRigType.R15
+                    if r15 then
+                        UpdateSkeletonLine(s[1], char:FindFirstChild("Head"), char:FindFirstChild("UpperTorso"))
+                        UpdateSkeletonLine(s[2], char:FindFirstChild("UpperTorso"), char:FindFirstChild("LowerTorso"))
+                        UpdateSkeletonLine(s[3], char:FindFirstChild("UpperTorso"), char:FindFirstChild("LeftUpperArm"))
+                        UpdateSkeletonLine(s[4], char:FindFirstChild("LeftUpperArm"), char:FindFirstChild("LeftLowerArm"))
+                        UpdateSkeletonLine(s[5], char:FindFirstChild("LeftLowerArm"), char:FindFirstChild("LeftHand"))
+                        UpdateSkeletonLine(s[6], char:FindFirstChild("UpperTorso"), char:FindFirstChild("RightUpperArm"))
+                        UpdateSkeletonLine(s[7], char:FindFirstChild("RightUpperArm"), char:FindFirstChild("RightLowerArm"))
+                        UpdateSkeletonLine(s[8], char:FindFirstChild("RightLowerArm"), char:FindFirstChild("RightHand"))
+                        UpdateSkeletonLine(s[9], char:FindFirstChild("LowerTorso"), char:FindFirstChild("LeftUpperLeg"))
+                        UpdateSkeletonLine(s[10], char:FindFirstChild("LeftUpperLeg"), char:FindFirstChild("LeftLowerLeg"))
+                        UpdateSkeletonLine(s[11], char:FindFirstChild("LeftLowerLeg"), char:FindFirstChild("LeftFoot"))
+                        UpdateSkeletonLine(s[12], char:FindFirstChild("LowerTorso"), char:FindFirstChild("RightUpperLeg"))
+                        UpdateSkeletonLine(s[13], char:FindFirstChild("RightUpperLeg"), char:FindFirstChild("RightLowerLeg"))
+                        UpdateSkeletonLine(s[14], char:FindFirstChild("RightLowerLeg"), char:FindFirstChild("RightFoot"))
+                    else
+                        local torso = char:FindFirstChild("Torso")
+                        UpdateSkeletonLine(s[1], char:FindFirstChild("Head"), torso)
+                        UpdateSkeletonLine(s[2], torso, char:FindFirstChild("Left Arm"))
+                        UpdateSkeletonLine(s[3], torso, char:FindFirstChild("Right Arm"))
+                        UpdateSkeletonLine(s[4], torso, char:FindFirstChild("Left Leg"))
+                        UpdateSkeletonLine(s[5], torso, char:FindFirstChild("Right Leg"))
+                        for i = 6, 14 do s[i].Visible = false end
+                    end
+                else
+                    if storage.SkeletonLines then
+                        for _, line in ipairs(storage.SkeletonLines) do line.Visible = false end
+                    end
+                end
+            else
+                if storage then
+                    if storage.SkeletonLines then
+                        for _, line in ipairs(storage.SkeletonLines) do line.Visible = false end
+                    end
+                end
+            end
+
+            if rootPart and isAlive and Settings.MasterESP and Settings.HealthTags and withinDistance then
+                local hbGui = char:FindFirstChild("StudioHealthBarESP")
+                if not hbGui then
+                    hbGui = Instance.new("BillboardGui")
+                    hbGui.Name = "StudioHealthBarESP"
+                    hbGui.Adornee = rootPart
+                    hbGui.Size = UDim2.fromOffset(4, 30)
+                    hbGui.StudsOffset = Vector3.new(-1.8, 0, 0)
+                    hbGui.AlwaysOnTop = true
+
+                    local bgBar = Instance.new("Frame")
+                    bgBar.Name = "BGBar"
+                    bgBar.Size = UDim2.fromScale(1, 1)
+                    bgBar.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+                    bgBar.BackgroundTransparency = 0.6
+                    bgBar.BorderSizePixel = 0
+                    bgBar.Parent = hbGui
+
+                    local bgCorner = Instance.new("UICorner")
+                    bgCorner.CornerRadius = UDim.new(1, 0)
+                    bgCorner.Parent = bgBar
+
+                    local fillBar = Instance.new("Frame")
+                    fillBar.Name = "FillBar"
+                    fillBar.AnchorPoint = Vector2.new(0, 1)
+                    fillBar.Position = UDim2.fromScale(0, 1)
+                    fillBar.Size = UDim2.fromScale(1, 1)
+                    fillBar.BackgroundColor3 = Color3.fromRGB(90, 220, 150)
+                    fillBar.BackgroundTransparency = 0.2
+                    fillBar.BorderSizePixel = 0
+                    fillBar.Parent = bgBar
+
+                    local fillCorner = Instance.new("UICorner")
+                    fillCorner.CornerRadius = UDim.new(1, 0)
+                    fillCorner.Parent = fillBar
+
+                    hbGui.Parent = char
+                end
+
+                if humanoid then
+                    local fillBar = hbGui:FindFirstChild("BGBar") and hbGui.BGBar:FindFirstChild("FillBar")
+                    if fillBar then
+                        local healthPercent = math.clamp(humanoid.Health / humanoid.MaxHealth, 0, 1)
+                        fillBar.Size = UDim2.fromScale(1, healthPercent)
+                        if healthPercent > 0.5 then
+                            fillBar.BackgroundColor3 = Color3.fromRGB(90, 220, 150)
+                        elseif healthPercent > 0.25 then
+                            fillBar.BackgroundColor3 = Color3.fromRGB(255, 200, 50)
+                        else
+                            fillBar.BackgroundColor3 = Color3.fromRGB(255, 60, 60)
+                        end
+                    end
+                end
+            else
+                local hbGui = char:FindFirstChild("StudioHealthBarESP")
+                if hbGui then hbGui:Destroy() end
+            end
+
+            if head and isAlive and Settings.MasterESP and (Settings.ItemTags or Settings.NameTags or Settings.DistanceTags) and withinDistance then
+                local billboard = head:FindFirstChild("StudioPlayerItemESP")
+                if not billboard then
+                    billboard = Instance.new("BillboardGui")
+                    billboard.Name = "StudioPlayerItemESP"
+                    billboard.Adornee = head
+                    billboard.Size = UDim2.fromOffset(130, 130)
+                    billboard.AlwaysOnTop = true
+
+                    local container = Instance.new("UIListLayout")
+                    container.Name = "ListLayout"
+                    container.HorizontalAlignment = Enum.HorizontalAlignment.Center
+                    container.VerticalAlignment = Enum.VerticalAlignment.Center
+                    container.SortOrder = Enum.SortOrder.LayoutOrder
+                    container.Padding = UDim.new(0, 3)
+                    container.Parent = billboard
+
+                    billboard.Parent = head
+                end
+
+                -- Reapply these outside the creation block so existing
+                -- billboards are corrected without needing to be recreated.
+                billboard.StudsOffset = Vector3.new(0, PLAYER_TAG_HEIGHT, 0)
+                billboard.SizeOffset = Vector2.new(0, PLAYER_TAG_SCREEN_OFFSET)
+
+                local billboardGui = billboard
+                local layout = billboardGui:FindFirstChild("ListLayout")
+
+                if layout then
+                    local existingBoxes = {}
+                    for _, child in ipairs(billboardGui:GetChildren()) do
+                        if child:IsA("Frame") then
+                            existingBoxes[child] = true
+                        end
+                    end
+
+                    local itemsToDisplay = {}
+                    local isTargetLocked = (IsLockedOn and CurrentTarget == player)
+
+                    if isFriend then
+                        table.insert(itemsToDisplay, {text = "TEAM", color = Color3.fromRGB(90, 255, 140)})
+                    end
+
+                    if isTargetLocked then
+                        table.insert(itemsToDisplay, {text = "[LOCKED]", color = Color3.fromRGB(255, 50, 50)})
+                    end
+
+                    if Settings.NameTags then
+                        local nameColor = isTargetLocked and Color3.fromRGB(255, 50, 50) or (isFriend and Color3.fromRGB(90, 255, 140) or Color3.fromRGB(255, 255, 255))
+                        table.insert(itemsToDisplay, {text = player.Name, color = nameColor})
+                    end
+
+                    if myRoot and Settings.DistanceTags then
+                        local dist = math.floor((myRoot.Position - head.Position).Magnitude)
+                        local distColor = isFriend and Color3.fromRGB(90, 255, 140) or Color3.fromRGB(255, 255, 255)
+                        table.insert(itemsToDisplay, {text = dist .. " studs", color = distColor})
+                    end
+
+                    local function IdentifyToolName(tool)
+                        local registeredInfo = getWeaponInfo(tool)
+                        if registeredInfo then
+                            return registeredInfo.Name, RARITY_COLORS[registeredInfo.Rarity] or Color3.fromRGB(255,255,255)
+                        end
+                        local tNameLower = string.lower(tool.Name)
+                        
+                        if string.find(tNameLower, "mp5") then
+                            return "MP5", Color3.fromRGB(255, 225, 50)
+                        end
+                        if string.find(tNameLower, "energy") and string.find(tNameLower, "shot") then
+                            return "Energy Shot", Color3.fromRGB(255, 100, 200)
+                        end
+
+                        for _, potentialpart in ipairs(tool:GetDescendants()) do
+                            local partnick = string.lower(potentialpart.Name)
+                            
+                            if string.find(partnick, "mp5") then
+                                return "MP5", Color3.fromRGB(255, 225, 50)
+                            end
+
+                            if string.find(partnick, "double barrel") then
+                                return "Double Barrel", Color3.fromRGB(180, 50, 255)
+                            elseif string.find(partnick, "sawnoff") then
+                                return "Sawnoff", Color3.fromRGB(50, 150, 255)
+                            elseif string.find(partnick, "hunting rifle") then
+                                return "Hunting Rifle", Color3.fromRGB(50, 150, 255)
+                            elseif string.find(partnick, "crowbar") then
+                                return "Crowbar", Color3.fromRGB(50, 150, 255)
+                            elseif string.find(partnick, "uzi") then
+                                return "Uzi", Color3.fromRGB(50, 150, 255)
+                            end
+
+                            local meshesprefixing = "meshes/"
+                            if string.sub(partnick, 1, #meshesprefixing) == meshesprefixing then
+                                local nameAfterPrefix = string.sub(partnick, #meshesprefixing + 1)
+                                local meshnamesearch = string.lower(nameAfterPrefix)
+
+                                for _, itemEntry in ipairs(ITEM_DATABASE) do
+                                    local dbMeshPattern = string.lower(itemEntry.meshPattern)
+                                    local matched = false
+
+                                    if itemEntry.isPrefix then
+                                        if string.sub(meshnamesearch, 1, #dbMeshPattern) == dbMeshPattern then
+                                            matched = true
+                                        end
+                                    else
+                                        if meshnamesearch == dbMeshPattern then
+                                            matched = true
+                                        end
+                                    end
+
+                                    if matched then
+                                        local r, g, b = itemEntry.colorHex:match("rgb%((%d+),(%d+),(%d+)%)")
+                                        local col = r and Color3.fromRGB(tonumber(r), tonumber(g), tonumber(b)) or Color3.fromRGB(50, 255, 100)
+                                        return itemEntry.displayName, col
+                                    end
+                                end
+                            elseif partnick == "butt" then
+                                return "Axe", Color3.fromRGB(50, 150, 255)
+                            elseif partnick == "bat_cube" then
+                                return "Metal Bat", Color3.fromRGB(50, 150, 255)
+                            end
+                        end
+                        return nil, nil
+                    end
+
+                    if Settings.ItemTags then
+                        local equippedToolName = nil
+                        local foundItemsMap = {}
+                        local additionalItems = {}
+
+                        for _, child in ipairs(char:GetChildren()) do
+                            if child:IsA("Tool") then
+                                local resolvedName, resolvedCol = IdentifyToolName(child)
+                                if resolvedName then
+                                    equippedToolName = resolvedName
+                                    foundItemsMap[equippedToolName] = {text = "[" .. equippedToolName .. "] [EQUIPPED]", color = Color3.fromRGB(50, 255, 100)}
+                                    break
+                                end
+                            end
+                        end
+
+                        local backpack = player:FindFirstChild("Backpack")
+                        if backpack then
+                            local checkedItems = {}
+                            for _, tool in ipairs(backpack:GetChildren()) do
+                                if tool:IsA("Tool") then
+                                    local resolvedName, resolvedCol = IdentifyToolName(tool)
+                                    if resolvedName and not checkedItems[resolvedName] then
+                                        checkedItems[resolvedName] = true
+                                        local itemCol = resolvedCol or Color3.fromRGB(50, 255, 100)
+                                        if not foundItemsMap[resolvedName] then
+                                            foundItemsMap[resolvedName] = true
+                                            table.insert(additionalItems, {text = "[" .. resolvedName .. "]", color = itemCol})
+                                        end
+                                    end
+                                end
+                            end
+                        end
+
+                        if equippedToolName and foundItemsMap[equippedToolName] and type(foundItemsMap[equippedToolName]) == "table" then
+                            table.insert(itemsToDisplay, foundItemsMap[equippedToolName])
+                        end
+
+                        for _, itemData in ipairs(additionalItems) do
+                            table.insert(itemsToDisplay, itemData)
+                        end
+                    end
+
+                    for index, itemData in ipairs(itemsToDisplay) do
+                        local itemBox = billboardGui:FindFirstChild("ItemBox_" .. index)
+                        if not itemBox then
+                            itemBox = Instance.new("Frame")
+                            itemBox.Name = "ItemBox_" .. index
+                            itemBox.Size = UDim2.fromOffset(140, 18)
+                            itemBox.BackgroundColor3 = Color3.fromRGB(15, 16, 22)
+                            itemBox.BackgroundTransparency = 0.45
+                            itemBox.BorderSizePixel = 0
+                            itemBox.LayoutOrder = index
+
+                            local corner = Instance.new("UICorner")
+                            corner.CornerRadius = UDim.new(0, 4)
+                            corner.Parent = itemBox
+
+                            local label = Instance.new("TextLabel")
+                            label.Name = "Label"
+                            label.Size = UDim2.fromScale(1, 1)
+                            label.BackgroundTransparency = 1
+                            label.TextSize = 11
+                            label.Font = Enum.Font.GothamBold
+                            label.TextStrokeTransparency = 0.2
+                            label.TextXAlignment = Enum.TextXAlignment.Center
+                            label.TextYAlignment = Enum.TextYAlignment.Center
+                            label.Parent = itemBox
+
+                            itemBox.Parent = billboardGui
+                        end
+
+                        existingBoxes[itemBox] = nil
+                        itemBox.Visible = true
+
+                        local label = itemBox:FindFirstChild("Label")
+                        if label then
+                            label.Text = itemData.text
+                            label.TextColor3 = itemData.color
+                        end
+                    end
+
+                    for leftBox, _ in pairs(existingBoxes) do
+                        leftBox:Destroy()
+                    end
+                end
+            else
+                local existing = head and head:FindFirstChild("StudioPlayerItemESP")
+                if existing then existing:Destroy() end
+            end
+        end
+    end
+end)
